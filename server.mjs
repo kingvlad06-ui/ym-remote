@@ -1,5 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
+import dgram from 'node:dgram';
+import { X509Certificate } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { writeFileSync, unlinkSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -785,9 +787,71 @@ try {
     console.log(`[https] listening on https://0.0.0.0:${HTTPS_PORT}`);
   });
   httpsServer.on('error', (e) => console.error('[https] error:', e.message));
+  // Warn if the generated certificate no longer matches this PC's current IP(s)
+  // (e.g. after DHCP address change). The cert SAN list is fixed at generation time.
+  try {
+    const certObj = new X509Certificate(httpsCert);
+    const san = certObj.subjectAltName || '';
+    const sanIps = san.split(',').map(x => x.trim().replace(/^IP Address:/i, '')).filter(Boolean);
+    const myIps = getLanIPs().map(i => i.address);
+    if (myIps.length && !myIps.some(ip => sanIps.includes(ip))) {
+      console.log('[https] WARNING: certificate SAN (' + sanIps.join(', ') + ') does not include current IP(s): ' + myIps.join(', '));
+      console.log('[https] Re-run generate-certs.ps1 and reinstall the CA on the phone, or fix this PC IP (DHCP reservation).');
+    }
+  } catch (e) { console.log('[https] cert check failed:', e.message); }
 } catch (e) {
   console.log('[https] disabled (no certs in ./certs):', e.message);
 }
+
+
+// ---- mDNS responder (best effort): advertise http://ym-remote.local:<PORT> ----
+// Lets the phone open the remote by name instead of typing the PC IP, where the
+// OS/browser resolves .local (support varies). Failure here never blocks the server.
+function startMdns() {
+  const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  socket.on('error', (e) => {
+    console.log('[mdns] disabled:', e.message);
+    try { socket.close(); } catch {}
+  });
+  socket.bind(5353, '0.0.0.0', () => {
+    try { socket.addMembership('224.0.0.251'); } catch (e) { console.log('[mdns] membership failed:', e.message); }
+    console.log(`[mdns] http://ym-remote.local:${PORT}`);
+  });
+  socket.on('message', (msg, rinfo) => {
+    try {
+      const labels = 'ym-remote.local'.split('.').map(x => Buffer.from(x, 'utf8'));
+      const needle = Buffer.concat(labels.map(l => Buffer.concat([Buffer.from([l.length]), l])));
+      const idx = msg.indexOf(needle);
+      if (idx < 0 || msg.length < idx + needle.length + 4) return;
+      const qtype = msg.readUInt16BE(idx + needle.length + 1);
+      if (qtype !== 1 && qtype !== 255 && qtype !== 28) return; // A / ANY / AAAA
+      const ips = getLanIPs().map(i => i.address).filter(a => !a.startsWith('169.254.'));
+      if (!ips.length) return;
+      const qend = idx + needle.length + 4;
+      const question = msg.subarray(12, qend);
+      const answers = [];
+      for (const ip of ips) {
+        const parts = ip.split('.').map(Number);
+        const hdr = Buffer.alloc(16);
+        hdr.writeUInt16BE(0xc00c, 0); // name pointer
+        hdr.writeUInt16BE(1, 2);      // type A
+        hdr.writeUInt16BE(0x8001, 4); // cache-flush bit + IN
+        hdr.writeUInt32BE(120, 6);    // TTL
+        hdr.writeUInt16BE(4, 10);     // RDLENGTH
+        Buffer.from(parts).copy(hdr, 12);
+        answers.push(hdr);
+      }
+      const head = Buffer.alloc(12);
+      msg.copy(head, 0, 0, 2);            // transaction id
+      head.writeUInt16BE(0x8400, 2);      // QR + AA
+      head.writeUInt16BE(1, 4);           // QDCOUNT
+      head.writeUInt16BE(answers.length, 6); // ANCOUNT
+      const packet = Buffer.concat([head, question, ...answers]);
+      socket.send(packet, rinfo.port, rinfo.address, () => {});
+    } catch {}
+  });
+}
+try { startMdns(); } catch (e) { console.log('[mdns] disabled:', e.message); }
 
 server.listen(PORT, HOST, () => {
   const ips = getLanIPs();
@@ -797,7 +861,8 @@ server.listen(PORT, HOST, () => {
   lines.push('  YM Remote (Яндекс Музыка) — запущен');
   lines.push('==============================================');
   lines.push(`  Локально:  http://127.0.0.1:${PORT}`);
-  lines.push(`  HTTPS (PWA): https://<LAN-IP>:${HTTPS_PORT}  (CA: http://<LAN-IP>:${PORT}/ca.crt)`);
+  const primaryLog = ips.find(i => i.address.startsWith('192.168.') || i.address.startsWith('10.') || i.address.startsWith('172.')) || ips[0];
+  if (primaryLog) lines.push(`  HTTPS (PWA): https://${primaryLog.address}:${HTTPS_PORT}  (CA: http://${primaryLog.address}:${PORT}/ca.crt)`);
   if (ips.length) {
     lines.push('  С телефона (в той же Wi‑Fi сети):');
     for (const ip of ips) {
