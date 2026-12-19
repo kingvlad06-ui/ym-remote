@@ -1,0 +1,13 @@
+# Secrets and generated certificates (generate your own, see README)
+certs/*
+!certs/.gitkeep
+!certs/san.example.cnf
+
+# Runtime / local state
+server.pid
+current-address.txt
+like-state.json
+*.log
+
+# Dependencies
+node_modules/

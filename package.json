@@ -1,0 +1,24 @@
+{
+  "name": "ym-remote",
+  "version": "1.0.0",
+  "description": "Пульт управления приложением «Яндекс Музыка» на Windows с Android-телефона по локальной сети (SMTC + веб-интерфейс + PWA)",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "yandex-music",
+    "remote-control",
+    "windows",
+    "smtc",
+    "android",
+    "pwa",
+    "node-js"
+  ],
+  "license": "MIT",
+  "author": "kingvlad06-ui"
+}
