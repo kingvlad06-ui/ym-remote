@@ -55,7 +55,15 @@ flowchart LR
 
 ## 🚀 Установка
 
-### 1. Клонировать репозиторий
+### 1. Скачать программу (два варианта)
+
+**Вариант А — готовый ZIP (Git не нужен):**
+скачайте архив [ym-remote-v1.0.0.zip](https://github.com/kingvlad06-ui/ym-remote/releases/latest/download/ym-remote-v1.0.0.zip)
+со страницы [Releases](https://github.com/kingvlad06-ui/ym-remote/releases)
+и распакуйте в удобную папку (например, `C:\ym-remote`).
+В архиве лежит `INSTALL.txt` с кратким стартом.
+
+**Вариант Б — через Git:**
 
 ```powershell
 git clone https://github.com/kingvlad06-ui/ym-remote.git

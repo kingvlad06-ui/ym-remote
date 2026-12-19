@@ -11,3 +11,6 @@ like-state.json
 
 # Dependencies
 node_modules/
+
+# Release builds (published as GitHub Release assets, not committed)
+dist/
