@@ -520,7 +520,8 @@ while ($true) {
     $line = $line.Trim()
     if ($line -eq '') { continue }
     try {
-        $cmd = $line | ConvertFrom-Json
+        $cmd = $null
+        try { $cmd = $line | ConvertFrom-Json } catch { $cmd = $null }
         $action = [string]$cmd.action
         $result = $null
 
@@ -730,12 +731,14 @@ while ($true) {
             }
         }
 
+        if ($null -ne $cmd -and $null -ne $cmd.id) { $result['id'] = $cmd.id }
         $json = $result | ConvertTo-Json -Compress -Depth 6
         Write-Output $json
         [Console]::Out.Flush()
     }
     catch {
         $err = @{ ok = $false; error = $_.Exception.Message }
+        if ($null -ne $cmd -and $null -ne $cmd.id) { $err['id'] = $cmd.id }
         $json = $err | ConvertTo-Json -Compress -Depth 4
         Write-Output $json
         [Console]::Out.Flush()

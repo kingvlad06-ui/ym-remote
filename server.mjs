@@ -17,7 +17,8 @@ const HTTPS_PORT = Number(process.env.HTTPS_PORT || 8766);
 let ps = null;
 let ready = false;
 let buffer = '';
-const waiters = [];
+let bridgeCmdId = 0;
+const waiters = new Map();
 
 function startBridge() {
   ready = false;
@@ -42,7 +43,17 @@ function startBridge() {
         console.log('[bridge] ready');
         continue;
       }
-      const waiter = waiters.shift();
+      let waiter = null;
+      if (msg && msg.id != null) {
+        const id = String(msg.id);
+        waiter = waiters.get(id) || null;
+        if (waiter) waiters.delete(id);
+      }
+      if (!waiter && waiters.size) {
+        const firstId = waiters.keys().next().value;
+        waiter = waiters.get(firstId) || null;
+        if (waiter) waiters.delete(firstId);
+      }
       if (waiter) waiter.resolve(msg);
     }
   });
@@ -56,7 +67,8 @@ function startBridge() {
     console.error('[bridge] exited with code', code);
     ready = false;
     ps = null;
-    while (waiters.length) waiters.shift().reject(new Error('bridge_exited'));
+    for (const w of waiters.values()) w.reject(new Error('bridge_exited'));
+    waiters.clear();
     setTimeout(startBridge, 1500);
   });
 }
@@ -64,20 +76,22 @@ function startBridge() {
 function sendCommand(cmd) {
   return new Promise((resolve, reject) => {
     if (!ps || !ps.stdin.writable) return reject(new Error('bridge_not_running'));
-    const timer = setTimeout(() => {
-      const i = waiters.findIndex(w => w.resolve === resolve);
-      if (i >= 0) waiters.splice(i, 1);
-      reject(new Error('timeout'));
-    }, 8000);
-    waiters.push({
+    const id = String(++bridgeCmdId);
+    let timer = null;
+    const waiter = {
       resolve: (v) => { clearTimeout(timer); resolve(v); },
       reject: (e) => { clearTimeout(timer); reject(e); },
-    });
+    };
+    timer = setTimeout(() => {
+      if (waiters.get(id) === waiter) waiters.delete(id);
+      reject(new Error('timeout'));
+    }, 15000);
+    waiters.set(id, waiter);
     try {
-      ps.stdin.write(JSON.stringify(cmd) + '\n');
+      ps.stdin.write(JSON.stringify(Object.assign({}, cmd, { id })) + '\n');
     } catch (e) {
+      if (waiters.get(id) === waiter) waiters.delete(id);
       clearTimeout(timer);
-      waiters.pop();
       reject(e);
     }
   });
@@ -262,7 +276,7 @@ const INDEX_HTML = `<!doctype html>
           <span id="pos">0:00</span>
           <span id="dur">0:00</span>
         </div>
-        <input type="range" id="seek" min="0" max="1000" value="0" step="1" />
+        <input type="range" id="seek" min="0" max="1000" value="0" step="0.1" />
       </div>
 
       <div class="controls">
@@ -365,11 +379,70 @@ const INDEX_HTML = `<!doctype html>
     $('addr').textContent = location.href;
 
     let seeking = false;
+    let seekPointerDown = false;
     let seekingVol = false;
     let localPos = 0;
     let localDur = 0;
     let localPlaying = false;
-    let lastTick = Date.now();
+    let anchorPos = 0;
+    let anchorAt = Date.now();
+    let lastServerRawPos = null;
+    let lastServerRawAt = 0;
+    let lastRenderedPos = -1;
+    let lastRenderedDur = -1;
+    let rafId = 0;
+    let pollTimer = null;
+    let pollInFlight = false;
+    let requestSeq = 0;
+    let appliedSeq = 0;
+
+    function clampPos(v, dur) {
+      v = Number(v) || 0;
+      if (v < 0) v = 0;
+      if (dur > 0 && v > dur) v = dur;
+      return v;
+    }
+
+    function setAnchor(pos, at) {
+      anchorAt = (typeof at === 'number') ? at : Date.now();
+      anchorPos = clampPos(pos, localDur);
+      localPos = anchorPos;
+    }
+
+    function currentPos(now) {
+      if (!localPlaying) return anchorPos;
+      const elapsed = Math.max(0, (now - anchorAt) / 1000);
+      return clampPos(anchorPos + elapsed, localDur);
+    }
+
+    function renderProgress(force, now) {
+      if (seeking) return;
+      now = (typeof now === 'number') ? now : Date.now();
+      const pos = currentPos(now);
+      localPos = pos;
+      const max = localDur > 0 ? localDur : 1000;
+      if (!force && localDur === lastRenderedDur && Math.abs(pos - lastRenderedPos) < 0.04) return;
+      lastRenderedPos = pos;
+      lastRenderedDur = localDur;
+      seek.max = String(max);
+      seek.value = String(Math.round(pos * 10) / 10);
+      seek.style.setProperty('--p', (max > 0 ? (pos / max) * 100 : 0) + '%');
+      posEl.textContent = fmt(pos);
+      durEl.textContent = fmt(localDur);
+    }
+
+    function scheduleFrame() {
+      if (!rafId && !document.hidden && localPlaying && !seeking) {
+        rafId = requestAnimationFrame(frame);
+      }
+    }
+
+    function frame() {
+      rafId = 0;
+      if (document.hidden || !localPlaying || seeking) return;
+      renderProgress(false, Date.now());
+      scheduleFrame();
+    }
 
     function fmt(sec) {
       sec = Math.max(0, Math.floor(Number(sec) || 0));
@@ -439,6 +512,7 @@ const INDEX_HTML = `<!doctype html>
 
     function applyState(s, opts) {
       const forceSync = !!(opts && opts.forceSync);
+      const keepPos = (opts && typeof opts.keepPos === 'number') ? opts.keepPos : null;
       if (!s || !s.ok) {
         dot.className = 'dot bad';
         statusPill.textContent = 'ошибка связи';
@@ -456,14 +530,20 @@ const INDEX_HTML = `<!doctype html>
         setVolIcon(s.volume, !!s.muted);
       }
 
+      const now = Date.now();
       if (!s.found) {
         statusPill.textContent = 'нет сессии';
         titleEl.textContent = 'Ничего не играет';
         artistEl.textContent = 'Запусти трек в приложении Яндекс Музыка на ПК';
         sourceEl.textContent = '';
         localPlaying = false;
-        localPos = 0; localDur = 0;
+        localDur = 0;
+        anchorPos = 0; anchorAt = now; localPos = 0;
         lastTrackKey = '';
+        lastServerRawPos = null;
+        lastServerRawAt = 0;
+        lastRenderedPos = -1;
+        lastRenderedDur = -1;
         uiLiked = null; uiDisliked = null;
         btnLike.classList.remove('is-on-like');
         btnDislike.classList.remove('is-on-dislike');
@@ -481,17 +561,23 @@ const INDEX_HTML = `<!doctype html>
       const trackKey = (s.artist || '') + '|' + (s.title || '') + '|' + (s.duration || '');
       const trackChanged = trackKey !== lastTrackKey;
       const wasPlaying = localPlaying;
-      const serverPos = Number(s.position) || 0;
-      const serverDur = Number(s.duration) || 0;
-      const now = Date.now();
+      const curLocal = wasPlaying ? currentPos(now) : anchorPos;
+      const playing = !!s.playing;
+      const serverDur = Math.max(0, Number(s.duration) || 0);
+      let rawPos = Number(s.position);
+      if (!Number.isFinite(rawPos) || rawPos < 0) rawPos = 0;
+      const serverPos = serverDur > 0 ? Math.min(rawPos, serverDur) : rawPos;
 
-      statusPill.textContent = s.playing ? 'играет' : 'пауза';
+      statusPill.textContent = playing ? 'играет' : 'пауза';
       titleEl.textContent = s.title || 'Без названия';
       artistEl.textContent = s.artist || 'Неизвестный исполнитель';
       sourceEl.textContent = s.app ? ('Источник: ' + s.app) : '';
-      localPlaying = !!s.playing;
-      localDur = serverDur;
-      const lastTrackKeyBefore = lastTrackKey;
+      const wasDur = localDur;
+      localPlaying = playing;
+      if (trackChanged) localDur = serverDur;
+      else if (serverDur > 0) localDur = serverDur;
+      const durChanged = Math.abs(localDur - wasDur) > 0.01;
+
       lastTrackKey = trackKey;
       setToggleIcon(localPlaying);
       art.classList.toggle('playing', localPlaying);
@@ -518,26 +604,43 @@ const INDEX_HTML = `<!doctype html>
       btnRepeat.setAttribute('aria-pressed', String(rep !== 'None'));
       repeatBadge.hidden = rep !== 'Track';
 
-      // Track-change toast disabled (title/artist already shown above player controls)
-
-      // Sync position: SMTC position can lag/stick while playing, so avoid snapping back every poll.
-      const drift = Math.abs(serverPos - localPos);
-      const shouldSyncPos = forceSync || trackChanged || !wasPlaying || !localPlaying || drift > 3 || localPos === 0;
-      if (shouldSyncPos) {
-        localPos = serverPos;
-        lastTick = now;
+      // Smooth clock-based progress: trust the local wall clock while playing and
+      // only accept server position corrections that are not stale SMTC lag.
+      let nextPos = null;
+      if (keepPos !== null) {
+        nextPos = keepPos;
+      } else if (trackChanged || forceSync || lastServerRawPos === null) {
+        nextPos = serverPos;
+      } else if (playing !== wasPlaying) {
+        if (wasPlaying && !playing) {
+          // Pausing: keep current position if SMTC reports a stale (behind) value.
+          nextPos = (serverPos < curLocal - 2.5) ? curLocal : serverPos;
+        } else {
+          nextPos = serverPos;
+        }
+      } else {
+        const rawChanged = Math.abs(serverPos - lastServerRawPos) >= 0.05;
+        const elapsed = lastServerRawAt ? Math.max(0, (now - lastServerRawAt) / 1000) : 0;
+        if (!playing) {
+          if (rawChanged) nextPos = serverPos;
+        } else if (rawChanged) {
+          const rawDelta = serverPos - lastServerRawPos;
+          if (rawDelta < -1.5) nextPos = serverPos;
+          else if (rawDelta > elapsed + 2.5) nextPos = serverPos;
+          else if (serverPos > curLocal + 2) nextPos = serverPos;
+        } else if (serverPos > curLocal + 2) {
+          nextPos = serverPos;
+        }
       }
 
-      if (!seeking) {
-        const max = localDur > 0 ? localDur : 1000;
-        const shownPos = Math.min(localPos, max);
-        seek.max = String(max);
-        seek.value = String(shownPos);
-        const pct = max > 0 ? (shownPos / max) * 100 : 0;
-        seek.style.setProperty('--p', pct + '%');
-        posEl.textContent = fmt(shownPos);
-        durEl.textContent = fmt(localDur);
-      }
+      if (nextPos !== null) setAnchor(nextPos, now);
+      else if (durChanged) { anchorPos = clampPos(anchorPos, localDur); localPos = anchorPos; }
+
+      lastServerRawPos = serverPos;
+      lastServerRawAt = now;
+
+      if (!seeking) renderProgress(true, now);
+      if (localPlaying && !seeking) scheduleFrame();
     }
 
     async function api(action, params) {
@@ -552,9 +655,13 @@ const INDEX_HTML = `<!doctype html>
     }
 
     async function doAction(action, params, opts) {
+      const seq = ++requestSeq;
       try {
         const s = await api(action, params);
-        applyState(s, opts);
+        if (seq >= appliedSeq) {
+          appliedSeq = seq;
+          applyState(s, opts);
+        }
         return s;
       } catch (e) {
         showBanner('Ошибка: ' + (e && e.message ? e.message : e));
@@ -562,20 +669,41 @@ const INDEX_HTML = `<!doctype html>
       }
     }
 
+    function schedulePoll() {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (document.hidden) return;
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        poll(false);
+      }, 2000);
+    }
+
     async function poll(forceSync) {
+      if (pollInFlight) return;
+      pollInFlight = true;
+      const seq = ++requestSeq;
       try {
         const s = await api('status');
-        applyState(s, { forceSync: !!forceSync });
+        if (seq >= appliedSeq) {
+          appliedSeq = seq;
+          applyState(s, { forceSync: !!forceSync });
+        }
       } catch (e) {
         dot.className = 'dot bad';
         statusPill.textContent = 'нет связи';
+      } finally {
+        pollInFlight = false;
+        schedulePoll();
       }
     }
 
     btnPrev.addEventListener('click', () => doAction('prev', null, { forceSync: true }));
     btnNext.addEventListener('click', () => doAction('next', null, { forceSync: true }));
-    btnToggle.addEventListener('click', () => doAction('toggle', null, { forceSync: true }));
-    btnRefresh.addEventListener('click', () => poll(true));
+    btnToggle.addEventListener('click', () => doAction('toggle', null));
+    btnRefresh.addEventListener('click', () => doAction('status', null, { forceSync: true }));
     btnLike.addEventListener('click', async () => {
       popButton(btnLike, 'pop-like');
       const r = await doAction('like');
@@ -602,14 +730,22 @@ const INDEX_HTML = `<!doctype html>
       seek.style.setProperty('--p', ((v / max) * 100) + '%');
       posEl.textContent = fmt(v);
     });
-    seek.addEventListener('change', async () => {
-      const v = Number(seek.value) || 0;
+    async function commitSeek() {
+      if (!seeking && !seekPointerDown) return;
+      seekPointerDown = false;
+      const v = clampPos(Number(seek.value) || 0, localDur);
       seeking = false;
-      localPos = v;
-      lastTick = Date.now();
-      await doAction('seek', { position: v }, { forceSync: true });
-    });
-    seek.addEventListener('pointerdown', () => { seeking = true; });
+      lastRenderedPos = -1;
+      setAnchor(v, Date.now());
+      renderProgress(true, Date.now());
+      if (localPlaying) scheduleFrame();
+      await doAction('seek', { position: v }, { keepPos: v });
+    }
+    seek.addEventListener('change', () => { commitSeek(); });
+    seek.addEventListener('pointerdown', () => { seekPointerDown = true; seeking = true; });
+    seek.addEventListener('pointerup', () => { if (seekPointerDown) commitSeek(); });
+    seek.addEventListener('pointercancel', () => { if (seekPointerDown) commitSeek(); });
+    window.addEventListener('pointerup', () => { if (seekPointerDown) commitSeek(); }, true);
 
     vol.addEventListener('input', () => {
       seekingVol = true;
@@ -626,30 +762,29 @@ const INDEX_HTML = `<!doctype html>
     });
     vol.addEventListener('pointerdown', () => { seekingVol = true; });
 
-    // Smooth local progress between polls
-    setInterval(() => {
-      if (!localPlaying || seeking || localDur <= 0) return;
-      const now = Date.now();
-      const dt = (now - lastTick) / 1000;
-      lastTick = now;
-      localPos = Math.min(localDur, localPos + dt);
-      seek.max = String(localDur);
-      seek.value = String(localPos);
-      seek.style.setProperty('--p', ((localPos / localDur) * 100) + '%');
-      posEl.textContent = fmt(localPos);
-      durEl.textContent = fmt(localDur);
-    }, 500);
+    window.addEventListener('blur', () => { if (seekPointerDown) commitSeek(); });
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
     document.addEventListener('pointerdown', () => requestWakeLock());
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) requestWakeLock(); });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        requestWakeLock();
+        if (!pollInFlight) poll(false);
+        else schedulePoll();
+        if (localPlaying && !seeking) {
+          renderProgress(true, Date.now());
+          scheduleFrame();
+        }
+      } else if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    });
     requestWakeLock();
 
-    poll();
-    setInterval(poll, 2000);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+    poll(false);
   </script>
 </body>
 </html>`;
